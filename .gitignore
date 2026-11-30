@@ -1,0 +1,8 @@
+# Credentials and local run state never leave the machine.
+.env
+.env.*
+!.env.example
+.local/
+/bin/
+__pycache__/
+*.pyc
