@@ -67,6 +67,10 @@ logs and `results.json` to `.local/runs/<nonce>/`.
   chunks sized by the range (`planRead`); callers pass the known length. Only a bare `io.EOF`
   ends a read; Blazer's wrapped `io.ErrUnexpectedEOF` is a failure.
 
+## Known technical debt
+
+Open review findings live in `TECH-DEBT.md`; read it before changing reads, re-mirror or cleanup.
+
 ## Conventions
 
 - Credentials, bucket names, account and bucket ids, tokens and signed URLs never reach output,
