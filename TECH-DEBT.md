@@ -3,7 +3,7 @@
 Open issues found in review that are not fixed yet. Each entry says where it is, what happens, and
 the suggested fix. Remove an entry when its fix lands.
 
-## Long gap with no bytes on slow links (affects users)
+## Long gap with no bytes during downloads (affects users)
 
 - Where: `internal/store/b2.go` (`planRead`, `splitReader`) and `internal/hub/server.go` (full reads).
 - What happens: after the first 256 KiB, a read requests chunks of up to 32 MiB, two in parallel.
@@ -13,6 +13,9 @@ the suggested fix. Remove an entry when its fix lands.
   to the service, and the 17 MiB test file more than about 1.7 MB/s. Each client retry only gains
   256 KiB, so on a slow link a download can fail even with retries. The README Limits section
   currently only suggests raising `HF_HUB_DOWNLOAD_TIMEOUT`.
+- Observed: it is not limited to slow links. On a link with sub-second connects to B2, one of two
+  `make demo` runs failed when `snapshot_download` timed out on `pytorch_model.bin` after the first
+  256 KiB, and every completed run reported client retries (`client_aborted` warnings).
 - Suggested fix: ramp the chunk size (256 KiB, 1 MiB, 4 MiB, 8 MiB, ...) or cap chunk size times
   concurrency at about 4 to 8 MiB on the serving path. That keeps the request count low without
   long silences.
