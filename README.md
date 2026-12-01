@@ -29,10 +29,11 @@ manifest, and deletes what it wrote. The first run installs the pinned client li
 
 Copied from a real run. Lines marked `[... N lines elided ...]` were left out and long lines end
 in `[...]`; the run's key prefix is shown as the default `b2-hf-model-mirror-tests/<nonce>/`,
-the local port as `<port>` and test durations as `(...)`. The first run also prints
+the local port as `<port>`, the B2 region as `<region>` and test durations as `(...)`. The first run also prints
 `installing pinned clients ...` and the pip install of the pinned client libraries.
 
 ```text
+B2 settings OK: the key authorized and opened the bucket (region <region>)
 == real-B2 checks: a failing upload source leaves no object, and a failed re-mirror keeps the served revision
 [... 2 lines elided ...]
     b2_integration_test.go:74: short-source: no object at b2-hf-model-mirror-tests/<nonce>/abort-check/short-source after the failed upload
@@ -40,37 +41,38 @@ the local port as `<port>` and test durations as `(...)`. The first run also pri
     b2_integration_test.go:93: existing: the original version (65536 bytes) is the only version after a failed overwrite
 --- PASS: TestIntegrationPutLeavesNothingWhenTheSourceFails (...)
 [... 3 lines elided ...]
-    mirror_integration_test.go:76: reset re-mirror failed as expected: upstream error: GET /org/model/resolve/6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837/sub/model.bin failed after 16384 of 32768 bytes: [...]
-    mirror_integration_test.go:80: reset: the served revision still verifies in B2
-    mirror_integration_test.go:76: short re-mirror failed as expected: upstream error: GET /org/model/resolve/6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837/sub/model.bin failed after 16384 of 32768 bytes: [...]
-    mirror_integration_test.go:80: short: the served revision still verifies in B2
-    mirror_integration_test.go:76: corrupt re-mirror failed as expected: integrity error: sub/model.bin: SHA-256 differs from the Hub's LFS oid; the version this run wrote was deleted and no manifest [...]
-    mirror_integration_test.go:80: corrupt: the served revision still verifies in B2
-    mirror_integration_test.go:49: cleanup removed 7 object versions (err <nil>)
+    mirror_integration_test.go:93: reset: re-mirror wrote no served file again; the served revision still verifies in B2
+    mirror_integration_test.go:93: short: re-mirror wrote no served file again; the served revision still verifies in B2
+    mirror_integration_test.go:93: corrupt: re-mirror wrote no served file again; the served revision still verifies in B2
+    mirror_integration_test.go:103: corrupt first mirror failed as expected: integrity error: sub/model.bin: SHA-256 differs from the Hub's LFS oid; the version this run wrote was deleted and no manifest was written
+    mirror_integration_test.go:108: no version of b2-hf-model-mirror-tests/<nonce>/corrupt-check/mirror/org/model/6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837/files/sub/model.bin remains in B2 after the integrity failure
+    mirror_integration_test.go:57: cleanup of b2-hf-model-mirror-tests/<nonce>/remirror-check/ removed 7 object versions (err <nil>)
+    mirror_integration_test.go:57: cleanup of b2-hf-model-mirror-tests/<nonce>/corrupt-check/ removed 1 object versions (err <nil>)
 --- PASS: TestIntegrationFailedRemirrorKeepsTheServedRevision (...)
 [... 4 lines elided ...]
 == 1/6 mirror prajjwal1/bert-tiny@6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837 into B2 under b2-hf-model-mirror-tests/<nonce>/
   asking the Hub for prajjwal1/bert-tiny@6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837 ...
   resolved prajjwal1/bert-tiny@6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837 -> commit 6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837
   mirroring 5 files (17.2 MiB) to b2-hf-model-mirror-tests/<nonce>/mirror/prajjwal1/bert-tiny/6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837/
+  [1/5] .gitattributes  downloaded 100%, uploaded to B2 100% (345 B)
   [1/5] .gitattributes 345 B sha256=9e5095cca6b0  (overall 0%)
+  [2/5] README.md  downloaded 100%, uploaded to B2 100% (2.5 KiB)
   [2/5] README.md 2.5 KiB sha256=55ce99eb2a82  (overall 0%)
   [3/5] config.json 285 B sha256=cf3179684f7c  (overall 0%)
-  [4/5] pytorch_model.bin  downloaded 47%, uploaded to B2 0% (16.9 MiB)
-  [4/5] pytorch_model.bin  downloaded 100%, uploaded to B2 1% (16.9 MiB)
-  [... 7 lines elided ...]
+  [4/5] pytorch_model.bin  downloaded 90%, uploaded to B2 0% (16.9 MiB)
+  [4/5] pytorch_model.bin  downloaded 100%, uploaded to B2 7% (16.9 MiB)
+[... 14 lines elided ...]
+  [4/5] pytorch_model.bin  downloaded 100%, uploaded to B2 100% (16.9 MiB)
   [4/5] pytorch_model.bin  downloaded 100%, uploaded to B2 100% (16.9 MiB)
   [4/5] pytorch_model.bin 16.9 MiB sha256=dab2c2bddcfb  (overall 99%)
   [5/5] vocab.txt 226.1 KiB sha256=07eced375cec  (overall 100%)
-  wrote b2-hf-model-mirror-tests/<nonce>/mirror/prajjwal1/bert-tiny/6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837/manifest.json (5 files, 17.2 MiB); revision 6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837 is [...]
+  wrote b2-hf-model-mirror-tests/<nonce>/mirror/prajjwal1/bert-tiny/6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837/manifest.json (5 files, 17.2 MiB); revision 6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837 is now served
 PASS  mirror command exits 0  exit 0
 == 2/6 read every object back from B2 and compare with the manifest
-  [... 3 lines elided ...]
-  [4/5] pytorch_model.bin  read back from B2 12% (16.9 MiB)
-  [4/5] pytorch_model.bin  read back from B2 24% (16.9 MiB)
-  [... 6 lines elided ...]
-  [4/5] pytorch_model.bin  read back from B2 90% (16.9 MiB)
-  [... 2 lines elided ...]
+[... 3 lines elided ...]
+  [4/5] pytorch_model.bin  read back from B2 1% (16.9 MiB)
+  [4/5] pytorch_model.bin  read back from B2 1% (16.9 MiB)
+[... 16 lines elided ...]
   5 of 5 objects match the manifest (17.2 MiB)
 PASS  B2 read-back matches manifest SHA-256 for every object  exit 0
 PASS  manifest command prints the revision manifest
@@ -86,12 +88,14 @@ PASS  client_check.py exits 0  exit 0
 PASS  revision endpoint returns the pinned commit and every file  5 siblings
 PASS  snapshot_download returns exactly the upstream file list  5 files
 PASS  .gitattributes: downloaded bytes match the Hub revision and the manifest  345 bytes, git blob dc08351d4dc0732d... (Hub oid)
-[... 2 lines elided ...]
+PASS  README.md: downloaded bytes match the Hub revision and the manifest  2560 bytes, git blob 488d07a361bd823c... (Hub oid)
+PASS  config.json: downloaded bytes match the Hub revision and the manifest  285 bytes, git blob 234608c922aaf398... (Hub oid)
 PASS  pytorch_model.bin: downloaded bytes match the Hub revision and the manifest  17756393 bytes, sha256 dab2c2bddcfb48ea... (Hub LFS oid)
 PASS  vocab.txt: downloaded bytes match the Hub revision and the manifest  231508 bytes, git blob fb140275c155a9c7... (Hub oid)
 PASS  Transformers loads the model and runs a forward pass  BertModel 4385920 params, hidden state [1, 11, 128]
 PASS  ranged second download matches the Hub SHA-256  17756393 bytes
 PASS  second download was served by ranged B2 reads (HTTP 206, NewRangeReader)  3 ranged reads of 6291456, 6291456, 5173481 bytes, 17756393 bytes in total
+WARN  service log shows interrupted downloads that clients retried (on a slow link, raise HF_HUB_DOWNLOAD_TIMEOUT)  client_aborted=1, b2_read_error=0, b2_short_read=0
 PASS  client gets the right error for branch name  raised RevisionNotFoundError
 PASS  client gets the right error for missing file  raised RemoteEntryNotFoundError
 PASS  client gets the right error for unmirrored revision  raised RevisionNotFoundError
@@ -109,7 +113,7 @@ PASS  HEAD sends ETag, X-Repo-Commit, X-Linked-Size and no Xet headers  ETag "da
   "revision": "6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837",
   "requested_revision": "6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837",
   "upstream": "https://huggingface.co",
-  "mirrored_at": "2026-11-30T22:19:44Z",
+  "mirrored_at": "2026-12-01T18:22:29Z",
   "files": [
     [... 21 lines elided ...]
     {
@@ -122,6 +126,7 @@ PASS  HEAD sends ETag, X-Repo-Commit, X-Linked-Size and no Xet headers  ETag "da
     [... 7 lines elided ...]
   ]
 }
+
 == 6/6 cleanup: delete exactly the keys this run wrote
   deleted version of b2-hf-model-mirror-tests/<nonce>/mirror/prajjwal1/bert-tiny/6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837/manifest.json
   [... 5 lines elided ...]
@@ -130,7 +135,7 @@ PASS  cleanup command exits 0  exit 0
 PASS  revision is gone from B2 after cleanup (manifest: not-found, exit 3)  exit 3
 PASS  a second cleanup finds nothing left under the revision prefix  cleanup removed 0 object versions
 
-26 of 26 checks passed; details in .local/runs/<nonce>/
+26 of 26 checks passed, 1 warning(s); details in .local/runs/<nonce>/
 ```
 
 `make test` runs the Go unit tests, `check-config`, two real-B2 checks (a failing or short
@@ -275,7 +280,7 @@ Every B2 call goes through Blazer with the user agent `b2ai-hf-model-mirror` (se
 
 Tested with `huggingface_hub` 2.4.0, Transformers 5.23.0 and PyTorch 2.15.0 (pinned with hashes
 in `tests/integration/requirements.txt`), Blazer v0.10.1, on macOS arm64 CPU, on
-2026-11-30: both Go integration checks and 26 of 26 end-to-end checks passed. The Go unit tests (`make unit`, also run in CI without
+2026-12-01: both Go integration checks and 26 of 26 end-to-end checks passed. The Go unit tests (`make unit`, also run in CI without
 credentials) cover the handlers, range parsing, validation, the mirror's integrity checks and
 cleanup with an in-memory store.
 

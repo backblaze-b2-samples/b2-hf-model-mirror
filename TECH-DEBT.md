@@ -60,12 +60,3 @@ the suggested fix. Remove an entry when its fix lands.
   integration test blocked inside a metadata call until the Go test timeout.
 - Suggested fix: a per-request context deadline (or HTTP transport timeouts) on every B2 call, so a
   stall becomes a bounded B2 error (exit 3).
-
-## Expected output not refreshed for the latest commit
-
-- Where: `README.md`, the expected-output block and the line that records the last full test run.
-- What happens: both still come from the run before the latest commit, which changed some output
-  (a configuration check line before the client install, and an INFO or WARN line about client
-  retries). No full `make test` or `make demo` finished on the latest commit because the network
-  was slow at the time.
-- Suggested fix: run `make test` and `make demo` on a healthy network and paste the new output.
