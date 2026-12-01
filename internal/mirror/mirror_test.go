@@ -145,7 +145,7 @@ func run(t *testing.T, hub *fakeHub, st store.Store, rev string) (*manifest.Mani
 	layout, _ := manifest.NewLayout("test-runs/test/nonce/")
 	var out bytes.Buffer
 	m, err := Run(context.Background(), Options{
-		Upstream: srv.URL, RepoID: repo, Revision: rev, Layout: layout, Store: st, Out: &out,
+		Upstream: srv.URL, RepoID: repo, Revision: rev, Layout: layout, Store: st, Out: &out, Progress: &out,
 	})
 	return m, out.String(), err
 }
@@ -258,10 +258,10 @@ func TestCleanupDeletesOnlyTheRevisionsOwnKeysAndAllTheirVersions(t *testing.T) 
 	if _, _, err := run(t, hub, st, commit); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := run(t, hub, st, commit); err != nil { // second version of every key
-		t.Fatal(err)
-	}
 	ctx := context.Background()
+	for _, k := range st.Keys() { // a second version of every key
+		st.Commit(k, []byte("older version"))
+	}
 	neighbours := []string{
 		"test-runs/test/nonce/mirror/" + repo + "/" + strings.Repeat("a", 40) + "/manifest.json",
 		"test-runs/test/other-nonce/mirror/" + repo + "/" + commit + "/manifest.json",
@@ -284,6 +284,31 @@ func TestCleanupDeletesOnlyTheRevisionsOwnKeysAndAllTheirVersions(t *testing.T) 
 	}
 }
 
+// A failed re-mirror can leave a file under files/ that the manifest does
+// not list; cleanup still removes it, and nothing outside the revision.
+func TestCleanupRemovesFilesTheManifestDoesNotList(t *testing.T) {
+	st := store.NewMemory()
+	if _, _, err := run(t, &fakeHub{files: sampleFiles()}, st, commit); err != nil {
+		t.Fatal(err)
+	}
+	layout, _ := manifest.NewLayout("test-runs/test/nonce/")
+	stray := layout.FileKey(repo, commit, "not-in-manifest.bin")
+	st.Commit(stray, []byte("left by a failed re-mirror"))
+	other := layout.FileKey(repo, strings.Repeat("c", 40), "config.json")
+	st.Commit(other, []byte("another revision"))
+	var out bytes.Buffer
+	n, err := Cleanup(context.Background(), st, layout, repo, commit, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 5 || strings.Contains(out.String(), "kept ") {
+		t.Fatalf("deleted %d versions, want 5 (manifest, 3 listed files, 1 unlisted):\n%s", n, out.String())
+	}
+	if got := strings.Join(st.Keys(), ","); got != other {
+		t.Fatalf("remaining keys = %s, want only %s", got, other)
+	}
+}
+
 func TestCleanupRejectsInvalidInput(t *testing.T) {
 	layout, _ := manifest.NewLayout("")
 	if _, err := Cleanup(context.Background(), store.NewMemory(), layout, "../x/y", commit, io.Discard); !errors.Is(err, manifest.ErrInvalid) {
@@ -299,7 +324,7 @@ func TestVerifyReadsBackEveryObjectAndDetectsTampering(t *testing.T) {
 	}
 	layout, _ := manifest.NewLayout("test-runs/test/nonce/")
 	var out bytes.Buffer
-	if err := Verify(context.Background(), st, layout, repo, commit, &out); err != nil {
+	if err := Verify(context.Background(), st, layout, repo, commit, &out, io.Discard); err != nil {
 		t.Fatalf("Verify on an intact mirror: %v", err)
 	}
 	key := layout.FileKey(repo, commit, "vocab.txt")
@@ -309,10 +334,14 @@ func TestVerifyReadsBackEveryObjectAndDetectsTampering(t *testing.T) {
 		}
 	}
 	_, _ = st.Put(context.Background(), key, strings.NewReader("[PAD]\n[UNK]\nhellO\n"), 18, nil)
-	if err := Verify(context.Background(), st, layout, repo, commit, io.Discard); !errors.Is(err, ErrIntegrity) {
+	if err := Verify(context.Background(), st, layout, repo, commit, io.Discard, io.Discard); !errors.Is(err, ErrIntegrity) {
 		t.Fatalf("Verify after tampering: err = %v, want ErrIntegrity", err)
 	}
-	if err := Verify(context.Background(), st, layout, repo, strings.Repeat("b", 40), io.Discard); !errors.Is(err, store.ErrNotFound) {
+	st.Commit(key, append(append([]byte{}, sampleFiles()[2].data...), '!'))
+	if err := Verify(context.Background(), st, layout, repo, commit, io.Discard, io.Discard); !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("Verify of a stored object longer than the manifest: err = %v, want ErrIntegrity", err)
+	}
+	if err := Verify(context.Background(), st, layout, repo, strings.Repeat("b", 40), io.Discard, io.Discard); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("Verify of an unmirrored revision: err = %v, want store.ErrNotFound", err)
 	}
 }
@@ -365,8 +394,8 @@ func (s slowReader) Read(p []byte) (int, error) {
 
 type slowReadStore struct{ *store.Memory }
 
-func (s slowReadStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
-	rc, err := s.Memory.Get(ctx, key)
+func (s slowReadStore) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	rc, err := s.Memory.GetRange(ctx, key, offset, length)
 	if err != nil {
 		return nil, err
 	}
@@ -384,7 +413,7 @@ func TestVerifyShowsReadBackProgress(t *testing.T) {
 	}
 	layout, _ := manifest.NewLayout("test-runs/test/nonce/")
 	var out bytes.Buffer
-	if err := Verify(context.Background(), slowReadStore{mem}, layout, repo, commit, &out); err != nil {
+	if err := Verify(context.Background(), slowReadStore{mem}, layout, repo, commit, &out, &out); err != nil {
 		t.Fatal(err)
 	}
 	if !regexp.MustCompile(`\[2/3\] sub/model.bin  read back from B2 [0-9]{1,2}%`).MatchString(out.String()) {
@@ -476,10 +505,7 @@ func TestCancelDuringUpstreamGETIsInterrupted(t *testing.T) {
 
 type blockingReadStore struct{ *store.Memory }
 
-func (s blockingReadStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
-	if strings.HasSuffix(key, "manifest.json") {
-		return s.Memory.Get(ctx, key)
-	}
+func (s blockingReadStore) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
 	return io.NopCloser(ctxReader{ctx}), nil
 }
 
@@ -496,21 +522,38 @@ func TestCancelDuringStoreReadIsInterrupted(t *testing.T) {
 	layout, _ := manifest.NewLayout("test-runs/test/nonce/")
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(50*time.Millisecond, cancel)
-	err := Verify(ctx, blockingReadStore{mem}, layout, repo, commit, io.Discard)
+	err := Verify(ctx, blockingReadStore{mem}, layout, repo, commit, io.Discard, io.Discard)
 	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "interrupted") {
 		t.Fatalf("err = %v, want an interrupted error wrapping context.Canceled", err)
 	}
 }
 
-// committingStore commits whatever it read, then reports a storage error
-// together with the id of the version it committed: the case where only that
-// version may be deleted.
-type committingStore struct{ *store.Memory }
+// failingPutStore fails every Put of a file key with a storage error and, as
+// the store.Store contract says, reports no version id with the error. It
+// counts DeleteVersion calls.
+type failingPutStore struct {
+	*store.Memory
+	deletes int
+}
 
-func (c committingStore) Put(ctx context.Context, key string, r io.Reader, size int64, p func(int64)) (string, error) {
-	data, _ := io.ReadAll(r)
-	id := c.Memory.Commit(key, data)
-	return id, fmt.Errorf("%w: finish upload of %s: service unavailable", store.ErrB2, key)
+func (f *failingPutStore) Put(ctx context.Context, key string, r io.Reader, size int64, p func(int64)) (string, error) {
+	if strings.Contains(key, "/files/") {
+		_, _ = io.Copy(io.Discard, r)
+		return "", fmt.Errorf("%w: finish upload of %s: service unavailable", store.ErrB2, key)
+	}
+	return f.Memory.Put(ctx, key, r, size, p)
+}
+
+func (f *failingPutStore) DeleteVersion(ctx context.Context, v store.Version) error {
+	f.deletes++
+	return f.Memory.DeleteVersion(ctx, v)
+}
+
+// failingDeleteStore cannot delete anything.
+type failingDeleteStore struct{ *store.Memory }
+
+func (failingDeleteStore) DeleteVersion(_ context.Context, v store.Version) error {
+	return fmt.Errorf("%w: delete %s: service unavailable", store.ErrB2, v.Key)
 }
 
 func brokenUpstream(t *testing.T, mode string) *httptest.Server {
@@ -563,32 +606,45 @@ func TestUpstreamFailureStoresNothingAndIsAnUpstreamError(t *testing.T) {
 	}
 }
 
-func TestFailedPutDeletesOnlyTheVersionItCommitted(t *testing.T) {
-	hub := &fakeHub{files: sampleFiles()}
-	mem := store.NewMemory()
-	if _, _, err := run(t, hub, mem, commit); err != nil {
-		t.Fatal(err)
-	}
+func TestStoreErrorOnPutLeavesEarlierVersionsAlone(t *testing.T) {
 	layout, _ := manifest.NewLayout("test-runs/test/nonce/")
-	if _, _, err := run(t, hub, committingStore{mem}, commit); !errors.Is(err, store.ErrB2) {
+	key := layout.FileKey(repo, commit, "config.json")
+	mem := store.NewMemory()
+	earlier := mem.Commit(key, []byte("left by an interrupted run"))
+	st := &failingPutStore{Memory: mem}
+	if _, _, err := run(t, &fakeHub{files: sampleFiles()}, st, commit); !errors.Is(err, store.ErrB2) {
 		t.Fatalf("err = %v, want the store error", err)
 	}
-	if err := Verify(context.Background(), mem, layout, repo, commit, io.Discard); err != nil {
-		t.Fatalf("the earlier mirror no longer verifies: %v", err)
-	}
-	vs, _ := mem.Versions(context.Background(), layout.FileKey(repo, commit, "config.json"))
-	if len(vs) != 1 {
-		t.Fatalf("config.json has %d versions, want only the original", len(vs))
+	vs, _ := mem.Versions(context.Background(), key)
+	if len(vs) != 1 || vs[0].ID != earlier || st.deletes != 0 {
+		t.Fatalf("versions %v, %d deletes: a failed Put must not touch versions it did not create", vs, st.deletes)
 	}
 }
 
-func TestFailedRemirrorKeepsTheServedRevision(t *testing.T) {
+func TestIntegrityMismatchSaysWhenItsVersionCouldNotBeDeleted(t *testing.T) {
+	hub := &fakeHub{files: sampleFiles(), corrupt: "sub/model.bin"}
+	_, _, err := run(t, hub, failingDeleteStore{store.NewMemory()}, commit)
+	if !errors.Is(err, ErrIntegrity) {
+		t.Fatalf("err = %v, want ErrIntegrity", err)
+	}
+	if strings.Contains(err.Error(), "was deleted") || !strings.Contains(err.Error(), "could not delete") {
+		t.Fatalf("err = %v, want it to say the version could not be deleted", err)
+	}
+	if _, _, err := run(t, hub, store.NewMemory(), commit); err == nil || !strings.Contains(err.Error(), "was deleted") {
+		t.Fatalf("err = %v, want it to say the version was deleted", err)
+	}
+}
+
+// A re-mirror of a revision that is already served skips every file whose
+// manifest entry matches the Hub listing and whose stored size matches, so a
+// broken or corrupt upstream cannot write a new version of a served key.
+func TestRemirrorOfAServedRevisionRewritesNoServedFile(t *testing.T) {
 	layout, _ := manifest.NewLayout("p/")
 	for _, mode := range []string{"reset", "short", "corrupt"} {
 		mem := store.NewMemory()
 		good := httptest.NewServer((&fakeHub{files: sampleFiles()}).handler(t))
 		_, err := Run(context.Background(), Options{Upstream: good.URL, RepoID: repo, Revision: commit,
-			Layout: layout, Store: mem, Out: io.Discard})
+			Layout: layout, Store: mem})
 		good.Close()
 		if err != nil {
 			t.Fatal(err)
@@ -599,14 +655,29 @@ func TestFailedRemirrorKeepsTheServedRevision(t *testing.T) {
 		} else {
 			bad = brokenUpstream(t, mode)
 		}
+		st := &orderStore{Memory: mem}
+		var progress bytes.Buffer
 		_, err = Run(context.Background(), Options{Upstream: bad.URL, RepoID: repo, Revision: commit,
-			Layout: layout, Store: mem, Out: io.Discard})
+			Layout: layout, Store: st, Progress: &progress})
 		bad.Close()
-		if err == nil {
-			t.Fatalf("%s: the failing re-mirror reported success", mode)
+		if err != nil {
+			t.Errorf("%s: re-mirror of a served revision failed: %v", mode, err)
 		}
-		if err := Verify(context.Background(), mem, layout, repo, commit, io.Discard); err != nil {
-			t.Errorf("%s: the served revision broke after a failed re-mirror: %v", mode, err)
+		for _, k := range st.puts {
+			if strings.Contains(k, "/files/") {
+				t.Errorf("%s: re-mirror wrote %s again", mode, k)
+			}
+		}
+		if !strings.Contains(progress.String(), "already in B2") {
+			t.Errorf("%s: progress does not say which files were skipped:\n%s", mode, progress.String())
+		}
+		if err := Verify(context.Background(), mem, layout, repo, commit, io.Discard, io.Discard); err != nil {
+			t.Errorf("%s: the served revision broke: %v", mode, err)
+		}
+		for _, f := range sampleFiles() {
+			if vs, _ := mem.Versions(context.Background(), layout.FileKey(repo, commit, f.path)); len(vs) != 1 {
+				t.Errorf("%s: %s has %d versions, want 1", mode, f.path, len(vs))
+			}
 		}
 	}
 }
@@ -653,7 +724,7 @@ func TestInterruptNamesTheFileBeingMirrored(t *testing.T) {
 	layout, _ := manifest.NewLayout("")
 	var out bytes.Buffer
 	_, err := Run(ctx, Options{Upstream: srv.URL, RepoID: repo, Revision: commit, Layout: layout,
-		Store: store.NewMemory(), Out: &out})
+		Store: store.NewMemory(), Out: io.Discard, Progress: &out})
 	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "interrupted while mirroring sub/model.bin") {
 		t.Fatalf("err = %v", err)
 	}
@@ -677,5 +748,47 @@ func TestUpstreamNetworkErrorsHideAddresses(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "/api/models/"+repo+"/revision/main") || !strings.Contains(err.Error(), "connection refused") {
 		t.Fatalf("error lacks the URL path or the error class: %v", err)
+	}
+}
+
+// Progress (status lines and the 2-second tickers) goes to Options.Progress,
+// which the CLI points at stderr; Out (stdout) carries only results.
+func TestProgressGoesToTheProgressWriterAndResultsToOut(t *testing.T) {
+	old := ProgressInterval
+	ProgressInterval = 10 * time.Millisecond
+	defer func() { ProgressInterval = old }()
+	srv := httptest.NewServer((&fakeHub{files: sampleFiles()}).handler(t))
+	defer srv.Close()
+	layout, _ := manifest.NewLayout("p/")
+	mem := store.NewMemory()
+	var out, progress bytes.Buffer
+	if _, err := Run(context.Background(), Options{Upstream: srv.URL, RepoID: repo, Revision: commit, Layout: layout,
+		Store: slowStore{mem}, Out: &out, Progress: &progress}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"asking the Hub", "resolved ", "mirroring 3 files", "[1/3] config.json", "uploaded to B2"} {
+		if !strings.Contains(progress.String(), want) {
+			t.Errorf("progress lacks %q:\n%s", want, progress.String())
+		}
+	}
+	if got := strings.TrimSpace(out.String()); strings.Count(got, "\n") != 0 ||
+		!strings.Contains(got, layout.ManifestKey(repo, commit)) || !strings.Contains(got, "is now served") {
+		t.Errorf("mirror stdout should be the one result line, got:\n%s", out.String())
+	}
+
+	out.Reset()
+	progress.Reset()
+	if err := Verify(context.Background(), slowReadStore{mem}, layout, repo, commit, &out, &progress); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(progress.String(), "read back from B2") {
+		t.Errorf("verify progress lacks the read-back ticker:\n%s", progress.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 4 || !strings.HasPrefix(lines[0], "ok  key=") || !strings.Contains(lines[3], "3 of 3 objects match") {
+		t.Errorf("verify stdout should be 3 ok lines and the summary, got:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "read back from B2") {
+		t.Errorf("verify progress leaked to stdout:\n%s", out.String())
 	}
 }

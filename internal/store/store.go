@@ -37,12 +37,14 @@ type Version struct {
 type Store interface {
 	// Put stores size bytes from r at key and returns the id of the version it
 	// created; progress (optional) receives bytes sent. If r fails or yields
-	// other than size bytes it stores nothing and returns ErrSource. An id is
-	// returned only when a version was committed.
+	// other than size bytes it stores nothing and returns ErrSource. The id is
+	// returned only on success: with any error it is empty, so a caller never
+	// has a version of its own to remove after a failed Put.
 	Put(ctx context.Context, key string, r io.Reader, size int64, progress func(done int64)) (string, error)
 	// Get opens the whole object.
 	Get(ctx context.Context, key string) (io.ReadCloser, error)
 	// GetRange opens length bytes from offset (length < 0 reads to the end).
+	// A known length lets the B2 store plan fewer download requests.
 	GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
 	// Size returns the stored size from the object's attributes.
 	Size(ctx context.Context, key string) (int64, error)
@@ -93,7 +95,7 @@ func (m *Memory) commit(key string, b []byte) string {
 }
 
 // Commit stores b as a new version of key without any checks (tests use it to
-// imitate a store that committed partial data).
+// seed versions, such as files an earlier or failed run left behind).
 func (m *Memory) Commit(key string, b []byte) string { return m.commit(key, b) }
 
 func (m *Memory) latest(key string) ([]byte, error) {

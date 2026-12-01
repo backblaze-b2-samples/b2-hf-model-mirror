@@ -2,6 +2,7 @@
 #
 #   make build    build bin/b2-hf-model-mirror
 #   make unit     go vet + unit tests (no credentials, no network)
+#   make check-config   check the B2 settings (authorize, open the bucket) in seconds
 #   make test     unit tests, then the end-to-end check against real B2
 #   make demo     the end-to-end check, printing the revision manifest
 #   make cleanup NONCE=<nonce> [PREFIX=<prefix>/]   remove what a kept run left in B2;
@@ -21,7 +22,7 @@ NONCE   := $(or $(USER_NONCE),$(shell date -u +%Y%m%dT%H%M%SZ)-$(shell od -An -N
 PREFIX  ?= b2-hf-model-mirror-tests/$(NONCE)/
 RUN_DIR := .local/runs/$(NONCE)
 
-.PHONY: build unit test demo e2e cleanup venv clean
+.PHONY: build unit check-config test demo e2e cleanup venv clean
 
 build:
 	$(GO) build -trimpath -o $(BIN) ./cmd/b2-hf-model-mirror
@@ -42,7 +43,11 @@ $(VENV)/.installed: tests/integration/requirements.txt
 
 venv: $(VENV)/.installed
 
-e2e: build venv
+# Runs before the first-run client install, so wrong B2 settings fail in seconds.
+check-config: build
+	@$(BIN) check-config
+
+e2e: build check-config venv
 	@echo "== real-B2 checks: a failing upload source leaves no object, and a failed re-mirror keeps the served revision"
 	$(GO) test -count=1 -tags integration ./internal/store ./internal/mirror -run Integration -v -args -prefix="$(PREFIX)"
 	$(VENV)/bin/python tests/integration/e2e.py --bin $(BIN) --python $(VENV)/bin/python \

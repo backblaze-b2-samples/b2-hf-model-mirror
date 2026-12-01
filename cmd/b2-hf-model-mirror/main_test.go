@@ -73,3 +73,13 @@ func TestUsageErrors(t *testing.T) {
 		}
 	}
 }
+
+// check-config validates the B2 settings without a network call when they
+// are missing or malformed, so make can run it before installing anything.
+func TestCheckConfigReportsMissingSettingsAsConfigErrors(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"check-config"}, func(string) string { return "" }, t.TempDir(), &stdout, &stderr)
+	if code != 2 || !strings.Contains(stderr.String(), "error (config)") || !strings.Contains(stderr.String(), "B2_BUCKET_NAME") {
+		t.Fatalf("exit %d, stderr %q; want exit 2 with a config error naming the missing settings", code, stderr.String())
+	}
+}

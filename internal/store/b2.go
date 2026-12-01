@@ -12,11 +12,39 @@ import (
 	"github.com/Backblaze/blazer/b2"
 )
 
-// Reader tuning for GetRange (see the comment there).
+// Reader tuning for GetRange. Blazer returns no byte until the chunk it is
+// reading has fully arrived, and each chunk is one B2 download request.
 const (
-	readChunkSize   = 256 << 10
-	readConcurrency = 8
+	firstChunkSize  = 256 << 10 // the first request: small, so the first byte arrives early
+	maxRestChunk    = 32 << 20  // the requests after it: as large as the range, up to 32 MiB
+	restConcurrency = 2         // rest chunks downloaded in parallel
 )
+
+// readPlan splits one read into B2 download requests.
+type readPlan struct {
+	first     int64 // bytes in the first request
+	restChunk int   // chunk size of the requests after the first (0: none)
+	requests  int   // download requests for a known length (0 when unknown)
+}
+
+// planRead plans a read of length bytes (length < 0 reads to the end of the
+// object): one small first request, then chunks sized by what remains, so a
+// 17 MiB read takes 2 requests instead of one per small chunk.
+func planRead(length int64) readPlan {
+	if length >= 0 && length <= firstChunkSize {
+		return readPlan{first: length, requests: 1}
+	}
+	p := readPlan{first: firstChunkSize, restChunk: maxRestChunk}
+	if length < 0 {
+		return p
+	}
+	rest := length - firstChunkSize
+	if rest < maxRestChunk {
+		p.restChunk = int(rest)
+	}
+	p.requests = 1 + int((rest+int64(p.restChunk)-1)/int64(p.restChunk))
+	return p
+}
 
 // UserAgent is sent on every request the Blazer client makes.
 const UserAgent = "b2ai-hf-model-mirror"
@@ -152,28 +180,40 @@ func (s *B2) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	return s.GetRange(ctx, key, 0, -1)
 }
 
-// GetRange uses Blazer's ranged reader (Object.NewRangeReader; NewReader is the
-// whole-object form). The first Read happens here so a missing object surfaces
-// as ErrNotFound before the caller writes response headers.
+// GetRange reads with Blazer's ranged reader (Object.NewRangeReader) in two
+// parts, as planRead says: the small first chunk is read here, so a missing
+// object surfaces as ErrNotFound before the caller writes response headers,
+// and the download of the rest starts at once in the background.
 func (s *B2) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
-	obj := s.bucket.Object(key)
-	var r *b2.Reader
-	if offset == 0 && length < 0 {
-		r = obj.NewReader(ctx)
-	} else {
-		r = obj.NewRangeReader(ctx, offset, length)
+	if length == 0 {
+		if _, err := s.Size(ctx, key); err != nil {
+			return nil, err
+		}
+		return io.NopCloser(strings.NewReader("")), nil
 	}
-	// Blazer buffers a whole chunk before the first Read returns, and its
-	// default chunk is 10 MB, so a client would see no byte until up to 10 MB
-	// arrived. Small chunks fetched in parallel start the response quickly.
-	r.ChunkSize = readChunkSize
-	r.ConcurrentDownloads = readConcurrency
-	pr := &peekReader{r: r}
-	if err := pr.fill(); err != nil {
-		_ = r.Close()
+	obj := s.bucket.Object(key)
+	p := planRead(length)
+	head := obj.NewRangeReader(ctx, offset, p.first)
+	head.ChunkSize = int(p.first)
+	head.ConcurrentDownloads = 1
+	buf, err := readHead(head, p.first)
+	_ = head.Close()
+	if err != nil {
 		return nil, fail(ctx, "read "+key, err, s.secrets)
 	}
-	return pr, nil
+	if int64(len(buf)) < p.first || p.restChunk == 0 {
+		// The object ended inside the first chunk, or the range fits in it.
+		return newSplitReader(buf, nil, nil), nil
+	}
+	restLen := int64(-1)
+	if length > 0 {
+		restLen = length - p.first
+	}
+	rctx, cancel := context.WithCancel(ctx)
+	rest := obj.NewRangeReader(rctx, offset+p.first, restLen)
+	rest.ChunkSize = p.restChunk
+	rest.ConcurrentDownloads = restConcurrency
+	return newSplitReader(buf, rest, cancel), nil
 }
 
 // Size reads the object's attributes (Object.Attrs).
@@ -213,38 +253,80 @@ func (s *B2) DeleteVersion(ctx context.Context, v Version) error {
 	return nil
 }
 
-// peekReader holds the first chunk read from B2 so errors are seen early.
-type peekReader struct {
-	r    *b2.Reader
-	buf  []byte
-	err  error
-	done bool
-}
-
-func (p *peekReader) fill() error {
-	buf := make([]byte, 32*1024)
-	n, err := io.ReadFull(p.r, buf)
-	p.buf = buf[:n]
-	switch {
-	case err == nil:
-	case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF):
-		p.done = true
-	default:
-		return err
+// readHead reads up to n bytes. Only a bare io.EOF ends the object early:
+// Blazer reports a download that kept breaking off as a wrapped
+// io.ErrUnexpectedEOF, which is returned as the failure it is.
+func readHead(r io.Reader, n int64) ([]byte, error) {
+	buf := make([]byte, n)
+	got := 0
+	for got < len(buf) {
+		k, err := r.Read(buf[got:])
+		got += k
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
-	return nil
+	return buf[:got], nil
 }
 
-func (p *peekReader) Read(b []byte) (int, error) {
-	if len(p.buf) > 0 {
-		n := copy(b, p.buf)
-		p.buf = p.buf[n:]
+// splitReader returns head, then the bytes of rest. The first Read of rest
+// starts in the background when the reader is created, so its download runs
+// while head is being consumed.
+type splitReader struct {
+	head   []byte
+	rest   io.ReadCloser
+	cancel context.CancelFunc
+	ready  chan struct{} // closed once the background first Read of rest returned
+	pbuf   []byte        // bytes from that first Read not yet returned
+	perr   error         // its error, returned after pbuf
+}
+
+func newSplitReader(head []byte, rest io.ReadCloser, cancel context.CancelFunc) *splitReader {
+	r := &splitReader{head: head, rest: rest, cancel: cancel, ready: make(chan struct{})}
+	if rest == nil {
+		close(r.ready)
+		return r
+	}
+	go func() {
+		defer close(r.ready)
+		buf := make([]byte, 32<<10)
+		n, err := rest.Read(buf)
+		r.pbuf, r.perr = buf[:n], err
+	}()
+	return r
+}
+
+func (r *splitReader) Read(p []byte) (int, error) {
+	if len(r.head) > 0 {
+		n := copy(p, r.head)
+		r.head = r.head[n:]
 		return n, nil
 	}
-	if p.done {
+	if r.rest == nil {
 		return 0, io.EOF
 	}
-	return p.r.Read(b)
+	<-r.ready
+	if len(r.pbuf) > 0 {
+		n := copy(p, r.pbuf)
+		r.pbuf = r.pbuf[n:]
+		return n, nil
+	}
+	if r.perr != nil {
+		return 0, r.perr
+	}
+	return r.rest.Read(p)
 }
 
-func (p *peekReader) Close() error { return p.r.Close() }
+func (r *splitReader) Close() error {
+	if r.rest == nil {
+		return nil
+	}
+	if r.cancel != nil {
+		r.cancel()
+	}
+	<-r.ready
+	return r.rest.Close()
+}

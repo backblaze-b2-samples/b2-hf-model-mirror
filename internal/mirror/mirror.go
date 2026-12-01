@@ -48,7 +48,8 @@ type Options struct {
 	Revision string // commit hash, branch or tag; stored under the resolved commit
 	Layout   manifest.Layout
 	Store    store.Store
-	Out      io.Writer
+	Out      io.Writer    // results: the line naming the written manifest
+	Progress io.Writer    // progress and status lines (the CLI passes stderr); nil discards them
 	Client   *http.Client // optional; built from the timeouts below when nil
 
 	// HeaderTimeout bounds the wait for upstream response headers (default 30s).
@@ -89,8 +90,14 @@ func Run(ctx context.Context, opts Options) (*manifest.Manifest, error) {
 		tr.ResponseHeaderTimeout = opts.HeaderTimeout
 		opts.Client = &http.Client{Transport: tr}
 	}
+	if opts.Out == nil {
+		opts.Out = io.Discard
+	}
+	if opts.Progress == nil {
+		opts.Progress = io.Discard
+	}
 	up := strings.TrimSuffix(opts.Upstream, "/")
-	out := opts.Out
+	out := opts.Progress
 
 	fmt.Fprintf(out, "asking the Hub for %s@%s ...\n", opts.RepoID, opts.Revision)
 	var info struct {
@@ -130,6 +137,23 @@ func Run(ctx context.Context, opts Options) (*manifest.Manifest, error) {
 	}
 	fmt.Fprintf(out, "mirroring %d files (%s) to %s\n", len(files), human(total), opts.Layout.RevisionPrefix(opts.RepoID, commit))
 
+	// A revision that is already served keeps its files: a file whose manifest
+	// entry matches the Hub listing and whose stored size matches is not
+	// downloaded or uploaded again, so a re-mirror never writes a new version
+	// of a key that clients are being served.
+	served := map[string]manifest.File{}
+	switch prev, err := loadManifest(ctx, opts.Store, opts.Layout, opts.RepoID, commit); {
+	case err == nil:
+		for _, f := range prev.Files {
+			served[f.Path] = f
+		}
+		fmt.Fprintf(out, "revision %s is already served; files that match the Hub listing are kept as they are\n", commit)
+	case ctx.Err() != nil:
+		return nil, fmt.Errorf("interrupted: %w", ctx.Err())
+	case !errors.Is(err, store.ErrNotFound):
+		fmt.Fprintf(out, "cannot read the existing manifest (%v); mirroring every file again\n", err)
+	}
+
 	m := &manifest.Manifest{
 		Schema: 1, RepoID: opts.RepoID, Revision: commit, Requested: opts.Revision, Upstream: up,
 		MirroredAt: time.Now().UTC().Format(time.RFC3339),
@@ -137,16 +161,25 @@ func Run(ctx context.Context, opts Options) (*manifest.Manifest, error) {
 	var done int64
 	for i, f := range files {
 		label := fmt.Sprintf("[%d/%d] %s", i+1, len(files), f.Path)
-		mf, err := mirrorFile(ctx, opts, up, commit, f, label)
+		mf, kept, err := keepServed(ctx, opts, commit, f, served)
 		if err != nil {
 			return nil, err
+		}
+		if !kept {
+			if mf, err = mirrorFile(ctx, opts, up, commit, f, label); err != nil {
+				return nil, err
+			}
 		}
 		done += f.Size
 		pct := 100.0
 		if total > 0 {
 			pct = float64(done) * 100 / float64(total)
 		}
-		fmt.Fprintf(out, "%s %s sha256=%s  (overall %.0f%%)\n", label, human(f.Size), mf.SHA256[:12], pct)
+		note := ""
+		if kept {
+			note = " already in B2, skipped"
+		}
+		fmt.Fprintf(out, "%s %s%s sha256=%s  (overall %.0f%%)\n", label, human(f.Size), note, mf.SHA256[:12], pct)
 		m.Files = append(m.Files, mf)
 	}
 	data, err := m.Encode()
@@ -157,8 +190,29 @@ func Run(ctx context.Context, opts Options) (*manifest.Manifest, error) {
 	if _, err := opts.Store.Put(ctx, key, strings.NewReader(string(data)), int64(len(data)), nil); err != nil {
 		return nil, err
 	}
-	fmt.Fprintf(out, "wrote %s (%d files, %s); revision %s is now served\n", key, len(m.Files), human(total), commit)
+	fmt.Fprintf(opts.Out, "wrote %s (%d files, %s); revision %s is now served\n", key, len(m.Files), human(total), commit)
 	return m, nil
+}
+
+// keepServed reports whether f is already stored for the served revision:
+// its manifest entry has the size, git oid and (for LFS files) SHA-256 the
+// Hub lists, and B2 reports the same stored size.
+func keepServed(ctx context.Context, opts Options, commit string, f upstreamEntry, served map[string]manifest.File) (manifest.File, bool, error) {
+	prev, ok := served[f.Path]
+	if !ok || prev.Size != f.Size || prev.GitOID != f.OID || prev.LFS != (f.LFS != nil) ||
+		(f.LFS != nil && prev.SHA256 != f.LFS.OID) {
+		return manifest.File{}, false, nil
+	}
+	size, err := opts.Store.Size(ctx, opts.Layout.FileKey(opts.RepoID, commit, f.Path))
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return manifest.File{}, false, nil
+	case err != nil:
+		return manifest.File{}, false, err
+	case size != f.Size:
+		return manifest.File{}, false, nil
+	}
+	return prev, true, nil
 }
 
 func mirrorFile(ctx context.Context, opts Options, up, commit string, f upstreamEntry, label string) (manifest.File, error) {
@@ -178,7 +232,7 @@ func mirrorFile(ctx context.Context, opts Options, up, commit string, f upstream
 	var read, sent atomic.Int64
 	body := io.TeeReader(io.LimitReader(resp.Body, f.Size+1), io.MultiWriter(sum256, git, counter{&read}))
 
-	stop := ticker(opts.Out, func() string {
+	stop := ticker(opts.Progress, func() string {
 		return fmt.Sprintf("%s  downloaded %s, uploaded to B2 %s (%s)", label,
 			percent(read.Load(), f.Size), percent(sent.Load(), f.Size), human(f.Size))
 	})
@@ -197,9 +251,8 @@ func mirrorFile(ctx context.Context, opts Options, up, commit string, f upstream
 			return manifest.File{}, fmt.Errorf("%w: GET %s failed after %d of %d bytes: %s", ErrUpstream, resp.Request.URL.Path,
 				read.Load(), f.Size, sourceClass(err))
 		}
-		// A store failure that still committed a version: remove only that version,
-		// never versions an earlier mirror wrote.
-		deleteVersion(ctx, opts.Store, key, version)
+		// Put returns a version id only when it succeeds, so there is no
+		// version of this run to remove, and earlier versions stay untouched.
 		return manifest.File{}, err
 	}
 	// GitOID keeps the oid the Hub lists, so tree listings match the Hub: the
@@ -220,7 +273,9 @@ func mirrorFile(ctx context.Context, opts Options, up, commit string, f upstream
 		// Read the stored object's attributes back from B2 (Object.Attrs).
 		size, err := opts.Store.Size(ctx, key)
 		if err != nil {
-			deleteVersion(ctx, opts.Store, key, version)
+			if derr := deleteVersion(ctx, opts.Store, key, version); derr != nil {
+				return manifest.File{}, fmt.Errorf("%w; could not delete the version this run wrote: %v", err, derr)
+			}
 			return manifest.File{}, err
 		}
 		if size != f.Size {
@@ -228,16 +283,20 @@ func mirrorFile(ctx context.Context, opts Options, up, commit string, f upstream
 		}
 	}
 	if mismatch != "" {
-		deleteVersion(ctx, opts.Store, key, version)
+		if derr := deleteVersion(ctx, opts.Store, key, version); derr != nil {
+			return manifest.File{}, fmt.Errorf("%w: %s: %s; could not delete the version this run wrote (%v), so run cleanup or mirror again; no manifest was written",
+				ErrIntegrity, f.Path, mismatch, derr)
+		}
 		return manifest.File{}, fmt.Errorf("%w: %s: %s; the version this run wrote was deleted and no manifest was written", ErrIntegrity, f.Path, mismatch)
 	}
 	return mf, nil
 }
 
-// Cleanup deletes every version of the keys a mirrored revision owns: the
-// files its manifest lists and the manifest itself. Without a manifest (an
-// interrupted run) it deletes what was uploaded under the revision's files/
-// prefix. Nothing outside <prefix>mirror/<repo-id>/<revision>/ is listed or deleted.
+// Cleanup deletes every version of the keys a mirrored revision owns: its
+// manifest.json and everything under its files/ prefix, including files a
+// failed re-mirror uploaded that the manifest does not list. Nothing outside
+// <prefix>mirror/<repo-id>/<revision>/ is listed or deleted. Progress lines go
+// to out.
 func Cleanup(ctx context.Context, st store.Store, layout manifest.Layout, repoID, revision string, out io.Writer) (int, error) {
 	if err := manifest.ValidateRepoID(repoID); err != nil {
 		return 0, err
@@ -245,40 +304,26 @@ func Cleanup(ctx context.Context, st store.Store, layout manifest.Layout, repoID
 	if err := manifest.ValidateRevision(revision); err != nil {
 		return 0, err
 	}
-	prefix := layout.RevisionPrefix(repoID, revision)
-	mkey := layout.ManifestKey(repoID, revision)
-	want := map[string]bool{}
-	m, err := loadManifest(ctx, st, layout, repoID, revision)
-	switch {
-	case err == nil:
-		want[mkey] = true
-		for _, f := range m.Files {
-			want[layout.FileKey(repoID, revision, f.Path)] = true
-		}
-	case errors.Is(err, store.ErrNotFound):
-		fmt.Fprintf(out, "no manifest at %s; removing files left by an interrupted mirror run\n", mkey)
-		want = nil
-	default:
-		return 0, err
-	}
-	return deleteKeys(ctx, st, prefix, want, out)
+	return deleteKeys(ctx, st, layout.RevisionPrefix(repoID, revision), out)
 }
 
-// deleteVersion best-effort deletes the one version id of key (the version
-// this run created); other versions of the key are kept.
-func deleteVersion(ctx context.Context, st store.Store, key, id string) {
+// deleteVersion deletes the one version id of key (the version this run
+// created); other versions of the key are kept. It fails when the version
+// cannot be listed or deleted.
+func deleteVersion(ctx context.Context, st store.Store, key, id string) error {
 	if id == "" {
-		return
+		return fmt.Errorf("%w: %s: the store returned no version id", store.ErrB2, key)
 	}
 	vs, err := st.Versions(ctx, key)
 	if err != nil {
-		return
+		return err
 	}
 	for _, v := range vs {
 		if v.Key == key && v.ID == id {
-			_ = st.DeleteVersion(ctx, v)
+			return st.DeleteVersion(ctx, v)
 		}
 	}
+	return fmt.Errorf("%w: version %s of %s is not listed", store.ErrNotFound, id, key)
 }
 
 func loadManifest(ctx context.Context, st store.Store, layout manifest.Layout, repoID, revision string) (*manifest.Manifest, error) {
@@ -302,8 +347,9 @@ func loadManifest(ctx context.Context, st store.Store, layout manifest.Layout, r
 }
 
 // Verify reads every file of a mirrored revision back from B2 and checks its
-// size and SHA-256 against the manifest, printing key, size and hash per object.
-func Verify(ctx context.Context, st store.Store, layout manifest.Layout, repoID, revision string, out io.Writer) error {
+// size and SHA-256 against the manifest. It prints key, size and hash per
+// object and a summary to out, and read-back progress to progress.
+func Verify(ctx context.Context, st store.Store, layout manifest.Layout, repoID, revision string, out, progress io.Writer) error {
 	if err := manifest.ValidateRepoID(repoID); err != nil {
 		return err
 	}
@@ -317,14 +363,16 @@ func Verify(ctx context.Context, st store.Store, layout manifest.Layout, repoID,
 	var bad []string
 	for i, f := range m.Files {
 		key := layout.FileKey(repoID, revision, f.Path)
-		rc, err := st.Get(ctx, key)
+		// One byte past the listed size, so a longer stored object is caught;
+		// a known length also lets the store plan few B2 requests.
+		rc, err := st.GetRange(ctx, key, 0, f.Size+1)
 		if err != nil {
 			return err
 		}
 		h := sha256.New()
 		var readBack atomic.Int64
 		label := fmt.Sprintf("[%d/%d] %s", i+1, len(m.Files), f.Path)
-		stop := ticker(out, func() string {
+		stop := ticker(progress, func() string {
 			return fmt.Sprintf("%s  read back from B2 %s (%s)", label, percent(readBack.Load(), f.Size), human(f.Size))
 		})
 		n, err := io.Copy(io.MultiWriter(h, counter{&readBack}), rc)
@@ -351,25 +399,25 @@ func Verify(ctx context.Context, st store.Store, layout manifest.Layout, repoID,
 	return nil
 }
 
-// deleteKeys deletes all versions under prefix whose key is in want (or, when
-// want is nil, every key under prefix+"files/").
-func deleteKeys(ctx context.Context, st store.Store, prefix string, want map[string]bool, out io.Writer) (int, error) {
+// deleteKeys deletes every version of prefix+"manifest.json" and of every key
+// under prefix+"files/", the manifest first.
+func deleteKeys(ctx context.Context, st store.Store, prefix string, out io.Writer) (int, error) {
 	versions, err := st.Versions(ctx, prefix)
 	if err != nil {
 		return 0, err
 	}
+	mkey := prefix + "manifest.json"
 	// The manifest goes first: an interrupted cleanup then leaves an unserved
 	// revision, never a served one with missing files.
 	sort.SliceStable(versions, func(i, j int) bool {
-		return versions[i].Key == prefix+"manifest.json" && versions[j].Key != prefix+"manifest.json"
+		return versions[i].Key == mkey && versions[j].Key != mkey
 	})
+	if len(versions) > 0 && versions[0].Key != mkey {
+		fmt.Fprintf(out, "no manifest at %s; removing files left by an interrupted or failed mirror run\n", mkey)
+	}
 	n, kept := 0, 0
 	for _, v := range versions {
-		ok := want[v.Key]
-		if want == nil {
-			ok = strings.HasPrefix(v.Key, prefix+"files/")
-		}
-		if !ok {
+		if v.Key != mkey && !strings.HasPrefix(v.Key, prefix+"files/") {
 			kept++
 			continue
 		}
@@ -380,7 +428,7 @@ func deleteKeys(ctx context.Context, st store.Store, prefix string, want map[str
 		fmt.Fprintf(out, "deleted version of %s\n", v.Key)
 	}
 	if kept > 0 {
-		fmt.Fprintf(out, "kept %d object versions under %s that this revision does not own\n", kept, prefix)
+		fmt.Fprintf(out, "kept %d object versions under %s outside manifest.json and files/\n", kept, prefix)
 	}
 	return n, nil
 }

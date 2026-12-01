@@ -133,8 +133,9 @@ PASS  a second cleanup finds nothing left under the revision prefix  cleanup rem
 26 of 26 checks passed; details in .local/runs/<nonce>/
 ```
 
-`make test` runs the Go unit tests, two real-B2 checks (a failing or short upload source leaves
-no object, and a failed re-mirror keeps an already served revision intact:
+`make test` runs the Go unit tests, `check-config`, two real-B2 checks (a failing or short
+upload source leaves no object, and a re-mirror against a broken upstream keeps an already
+served revision intact:
 `internal/store/b2_integration_test.go`, `internal/mirror/mirror_integration_test.go`), and then
 the same end-to-end check without printing the manifest.
 
@@ -152,7 +153,8 @@ For a revision you mirrored yourself:
 ./bin/b2-hf-model-mirror cleanup --repo prajjwal1/bert-tiny --revision 6f75de8b60a9f8a2fdf7b69cbd86d9e64bcb3837
 ```
 
-It deletes every version of the files the manifest lists and the manifest itself, and nothing
+It deletes every version of the manifest and of every file under the revision's `files/`
+prefix, including a file a failed re-mirror left that the manifest does not list, and nothing
 outside `mirror/<repo-id>/<commit>/`.
 
 ## Mirror and serve your own model
@@ -179,12 +181,16 @@ Transformers (`from_pretrained(..., revision=<commit>)`) and vLLM download throu
 `huggingface_hub`, so the same `HF_ENDPOINT` applies to them. The tests exercise
 `huggingface_hub` and Transformers; vLLM is not exercised here.
 
-Other commands: `manifest` prints a revision's `manifest.json` from B2, and `verify` reads
-every object back from B2 and checks its size and SHA-256 against the manifest. All commands
-take `--prefix` to place the mirror under a key prefix (empty by default).
+Other commands: `manifest` prints a revision's `manifest.json` from B2, `verify` reads
+every object back from B2 and checks its size and SHA-256 against the manifest, and
+`check-config` checks the B2 settings in a few seconds (it authorizes the key and opens the
+bucket; `make test` and `make demo` run it before installing anything). All commands take
+`--prefix` to place the mirror under a key prefix (empty by default).
 
-`mirror` and `verify` print progress for every file that takes more than 2 seconds (download and
-upload percentages, or read-back percentage). Upstream requests give up when the Hub sends no
+Results go to stdout (the manifest, the `verify` lines and summary, the line naming the
+written manifest, the cleanup count) and progress goes to stderr, so `> file` captures only
+results. `mirror` and `verify` print progress for every file that takes more than 2 seconds
+(download and upload percentages, or read-back percentage). Upstream requests give up when the Hub sends no
 response headers for 30 seconds or no data for 60 seconds. A Hub answer of 401 or 403 is reported
 as "repo not found, private or gated (the mirror sends no Hub token)".
 
@@ -200,21 +206,25 @@ credentials.
    Blazer's `Object.NewWriter`, while the service computes its SHA-256 and git blob id and
    compares them with what the Hub lists (the LFS SHA-256 for large files, the git oid for the
    rest). `Object.Attrs` then confirms the stored size. Any mismatch deletes the version this run
-   wrote (by its B2 file id; older versions of the key stay) and stops the run. If the Hub
-   connection fails or ends early, the upload is aborted (the writer's context is cancelled
-   before `Close`, so Blazer commits nothing) and the run stops with an upstream error (exit 4).
-   A failed re-mirror of a revision that is already served therefore leaves it intact.
+   wrote (by its B2 file id; older versions of the key stay) and stops the run; if that delete
+   fails, the error says so. If the Hub connection fails or ends early, the upload is aborted
+   (the writer's context is cancelled before `Close`, so Blazer commits nothing) and the run
+   stops with an upstream error (exit 4). Re-mirroring a revision that is already served
+   keeps every file whose manifest entry matches the Hub listing and whose stored size matches,
+   without downloading or uploading it again, so a re-mirror never writes a new version of a
+   file clients are being served.
    `manifest.json` (paths, sizes, SHA-256, Hub oids) is written last, so an interrupted run is
    never served.
 2. **Layout in B2.** `mirror/<repo-id>/<commit>/files/<path>` for the files and
    `mirror/<repo-id>/<commit>/manifest.json` beside them, under an optional `--prefix`.
 3. **Serve.** `serve` answers the Hub endpoints a plain `snapshot_download` uses, from the
-   manifest, and streams file bytes from B2 with `Object.NewReader`. A `Range` request becomes
-   a ranged B2 read with `Object.NewRangeReader`, so resumed downloads and block readers such as
-   `HfFileSystem` fetch only the bytes they ask for. Each read fetches 256 KiB chunks, 8 in
-   parallel, because Blazer returns no byte until its current chunk has arrived: small chunks
-   keep the first byte early, which matters for clients with a per-read timeout
-   (`huggingface_hub` waits 10 seconds by default).
+   manifest, and streams file bytes from B2 with `Object.NewRangeReader`. A `Range` request
+   reads only that window, so resumed downloads and block readers such as `HfFileSystem` fetch
+   only the bytes they ask for. Blazer returns no byte until its current chunk (one B2 download
+   request) has arrived, so each read starts with one 256 KiB request, which keeps the first
+   byte early for clients with a per-read timeout (`huggingface_hub` waits 10 seconds by
+   default), and fetches the rest of the range in requests of up to 32 MiB, started while the
+   first chunk is being sent.
 
 | Endpoint | Answer |
 |---|---|
@@ -233,7 +243,7 @@ The mirror emits no Xet transfer headers (`X-Xet-*`), so clients that have `hf_x
 still use plain HTTP downloads from the mirror.
 
 Every B2 call goes through Blazer with the user agent `b2ai-hf-model-mirror` (see
-`internal/store/b2.go`): `NewClient`, `Bucket`, `NewWriter`, `NewReader`, `NewRangeReader`,
+`internal/store/b2.go`): `NewClient`, `Bucket`, `NewWriter`, `NewRangeReader`,
 `Attrs`, and for cleanup `List` with `ListPrefix` and `ListHidden` plus `Delete`.
 
 ## Correctness evidence
@@ -254,9 +264,14 @@ Every B2 call goes through Blazer with the user agent `b2ai-hf-model-mirror` (se
   the errors above;
 - cleanup removes the revision, the manifest lookup then returns not-found, and a second
   cleanup finds nothing left;
+- the service log is scanned for downloads that clients gave up on and retried (`client_aborted`,
+  `b2_read_error`, `b2_short_read`); they never fail a check, but a nonzero count prints a
+  `WARN` line;
 - before that, two Go checks against real B2: an upload whose source fails or ends early leaves
-  no object (and keeps an existing version), and a re-mirror of a served revision that fails
-  (connection reset, short body, corrupt bytes) leaves that revision verifying.
+  no object (and keeps an existing version); a re-mirror of a served revision against a broken
+  upstream (connection reset, short body, corrupt bytes) writes no new version of a served file
+  and leaves the revision verifying; and a first mirror that gets corrupt bytes deletes the
+  version it wrote.
 
 Tested with `huggingface_hub` 2.4.0, Transformers 5.23.0 and PyTorch 2.15.0 (pinned with hashes
 in `tests/integration/requirements.txt`), Blazer v0.10.1, on macOS arm64 CPU, on
@@ -319,6 +334,11 @@ meant replacing most of its code, so the service implements the three endpoints 
   fail with `404 EntryNotFound` ("missing from B2").
 - `HEAD` on a resolve URL answers from the cached manifest and does not touch B2, so it does
   not notice an object deleted behind the service's back; the following `GET` does.
+- `huggingface_hub` gives up on a read after 10 seconds without data and retries. After the
+  first 256 KiB, the service sends nothing until the next whole chunk (up to 32 MiB) has
+  arrived from B2, so on a slow link between the service and B2, or between the client and the
+  service, raise `HF_HUB_DOWNLOAD_TIMEOUT` (seconds) in the client's environment.
+- Each open read holds up to two 32 MiB chunks in memory while it streams.
 - `serve` stops gracefully on Ctrl+C or SIGTERM and then exits 0. The other commands exit 130
   when interrupted.
 - Unfinished large-file uploads: a failed upload is cancelled right away, but if the process is

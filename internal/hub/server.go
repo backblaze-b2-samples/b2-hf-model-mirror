@@ -403,8 +403,10 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request, repoID, rev, pa
 		rl.tag(fmt.Sprintf("b2_range=%d+%d", offset, length))
 		rc, err = s.st.GetRange(r.Context(), key, offset, length)
 	} else {
+		// The manifest gives the length, so the store can plan its B2
+		// requests for the whole file.
 		rl.tag("b2_read=full")
-		rc, err = s.st.Get(r.Context(), key)
+		rc, err = s.st.GetRange(r.Context(), key, 0, length)
 	}
 	if errors.Is(err, store.ErrNotFound) {
 		rl.tag("b2_error=not_found")
@@ -432,6 +434,9 @@ func (s *Server) resolve(w http.ResponseWriter, r *http.Request, repoID, rev, pa
 		rl.tag("client_aborted")
 	case src.err != nil:
 		rl.tag("b2_read_error=" + strings.ReplaceAll(truncateTag(src.err.Error()), " ", "_"))
+	case n < length:
+		// B2 ended the object before the length the manifest lists.
+		rl.tag(fmt.Sprintf("b2_short_read=%d/%d", n, length))
 	}
 	return nil
 }
@@ -445,7 +450,7 @@ type readErr struct {
 
 func (e *readErr) Read(p []byte) (int, error) {
 	n, err := e.r.Read(p)
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err != nil && err != io.EOF { // only a bare io.EOF is the end of the object
 		e.err = err
 	}
 	return n, err

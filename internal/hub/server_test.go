@@ -361,10 +361,7 @@ func TestRequestLogRecordsManifestReads(t *testing.T) {
 
 type brokenReadStore struct{ *store.Memory }
 
-func (b brokenReadStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
-	if strings.HasSuffix(key, "manifest.json") {
-		return b.Memory.Get(ctx, key)
-	}
+func (b brokenReadStore) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
 	return io.NopCloser(io.MultiReader(strings.NewReader("0123"), errReader{})), nil
 }
 
@@ -399,10 +396,7 @@ type ctxBlockingStore struct {
 	midStream bool
 }
 
-func (c ctxBlockingStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
-	if strings.HasSuffix(key, "manifest.json") {
-		return c.Memory.Get(ctx, key)
-	}
+func (c ctxBlockingStore) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
 	if !c.midStream {
 		<-ctx.Done()
 		return nil, fmt.Errorf("interrupted: read %s: %w", key, ctx.Err())
@@ -427,6 +421,34 @@ func TestClientDisconnectIsTaggedClientAborted(t *testing.T) {
 		if !strings.Contains(log.String(), "client_aborted") || strings.Contains(log.String(), "b2_error") ||
 			strings.Contains(log.String(), "b2_read_error") {
 			t.Errorf("midStream=%v: a client disconnect was not tagged client_aborted: %s", mid, log.String())
+		}
+	}
+}
+
+// shortReadStore returns fewer bytes than the manifest lists, ending with a
+// clean io.EOF, for both whole and ranged reads.
+type shortReadStore struct{ *store.Memory }
+
+func (s shortReadStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	return s.GetRange(ctx, key, 0, -1)
+}
+
+func (s shortReadStore) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	if strings.HasSuffix(key, "manifest.json") {
+		return s.Memory.GetRange(ctx, key, offset, length)
+	}
+	return io.NopCloser(strings.NewReader("0123")), nil
+}
+
+func TestRequestLogTagsAShortB2Read(t *testing.T) {
+	_, mem, _ := setup(t)
+	layout, _ := manifest.NewLayout("test-runs/test/run/")
+	for _, hdr := range []map[string]string{nil, {"Range": "bytes=2-20"}} {
+		var log bytes.Buffer
+		s := New(shortReadStore{mem}, layout, &log)
+		do(s, "GET", "/"+repo+"/resolve/"+sha+"/sub/model.bin", hdr)
+		if !strings.Contains(log.String(), "b2_short_read=4/") || strings.Contains(log.String(), "client_aborted") {
+			t.Errorf("range %v: a B2 read that ended early was not tagged: %s", hdr, log.String())
 		}
 	}
 }

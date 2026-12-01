@@ -6,6 +6,9 @@
 //	b2-hf-model-mirror manifest --repo ORG/NAME --revision COMMIT [--prefix P]
 //	b2-hf-model-mirror verify   --repo ORG/NAME --revision COMMIT [--prefix P]
 //	b2-hf-model-mirror cleanup  --repo ORG/NAME --revision COMMIT [--prefix P]
+//	b2-hf-model-mirror check-config
+//
+// Results go to stdout; progress and status lines go to stderr.
 //
 // Exit codes: 0 ok, 2 usage or configuration, 3 B2, 4 upstream Hub,
 // 5 integrity, 130 interrupted, 1 anything else.
@@ -38,6 +41,7 @@ const usage = `usage:
   b2-hf-model-mirror manifest --repo ORG/NAME --revision COMMIT [--prefix P]
   b2-hf-model-mirror verify   --repo ORG/NAME --revision COMMIT [--prefix P]
   b2-hf-model-mirror cleanup  --repo ORG/NAME --revision COMMIT [--prefix P]
+  b2-hf-model-mirror check-config   (validate the B2 settings, authorize and open the bucket)
 B2 settings come from B2_APPLICATION_KEY_ID, B2_APPLICATION_KEY, B2_BUCKET_NAME
 and B2_REGION in the environment or in ./.env.`
 
@@ -107,6 +111,7 @@ func dispatch(ctx context.Context, args []string, getenv func(string) string, di
 		fs.StringVar(&c.revision, "revision", "", "mirrored commit hash")
 	case "serve":
 		fs.StringVar(&c.addr, "addr", "127.0.0.1:8080", "listen address")
+	case "check-config":
 	default:
 		return fmt.Errorf("%w: unknown command %q", errUsage, cmd)
 	}
@@ -116,7 +121,7 @@ func dispatch(ctx context.Context, args []string, getenv func(string) string, di
 	if fs.NArg() > 0 {
 		return fmt.Errorf("%w: unexpected argument %q", errUsage, fs.Arg(0))
 	}
-	if cmd != "serve" && (c.repo == "" || c.revision == "") {
+	if cmd != "serve" && cmd != "check-config" && (c.repo == "" || c.revision == "") {
 		return fmt.Errorf("%w: %s needs --repo and --revision", errUsage, cmd)
 	}
 	layout, err := manifest.NewLayout(c.prefix)
@@ -135,11 +140,15 @@ func dispatch(ctx context.Context, args []string, getenv func(string) string, di
 	if err != nil {
 		return err
 	}
+	if cmd == "check-config" {
+		fmt.Fprintf(stdout, "B2 settings OK: the key authorized and opened the bucket (region %s)\n", cfg.Region)
+		return nil
+	}
 
 	switch cmd {
 	case "mirror":
 		_, err := mirror.Run(ctx, mirror.Options{
-			Upstream: c.upstream, RepoID: c.repo, Revision: c.revision, Layout: layout, Store: st, Out: stdout,
+			Upstream: c.upstream, RepoID: c.repo, Revision: c.revision, Layout: layout, Store: st, Out: stdout, Progress: stderr,
 		})
 		return err
 	case "manifest":
@@ -163,9 +172,9 @@ func dispatch(ctx context.Context, args []string, getenv func(string) string, di
 		fmt.Fprintln(stdout)
 		return nil
 	case "verify":
-		return mirror.Verify(ctx, st, layout, c.repo, c.revision, stdout)
+		return mirror.Verify(ctx, st, layout, c.repo, c.revision, stdout, stderr)
 	case "cleanup":
-		n, err := mirror.Cleanup(ctx, st, layout, c.repo, c.revision, stdout)
+		n, err := mirror.Cleanup(ctx, st, layout, c.repo, c.revision, stderr)
 		if err != nil {
 			return err
 		}

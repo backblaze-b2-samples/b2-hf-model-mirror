@@ -18,6 +18,7 @@ Writes logs and results.json to .local/runs/<nonce>/ (gitignored).
 import argparse
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -37,10 +38,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 class Checks:
     def __init__(self):
         self.items = []
+        self.warnings = []
 
     def check(self, name, ok, detail=""):
         self.items.append({"check": name, "ok": bool(ok), "detail": detail})
         print(f"{'PASS' if ok else 'FAIL'}  {name}{('  ' + detail) if detail else ''}", flush=True)
+
+    def warn(self, name, detail=""):
+        """A finding that does not fail the run but should not pass silently."""
+        self.warnings.append({"warning": name, "detail": detail})
+        print(f"WARN  {name}{('  ' + detail) if detail else ''}", flush=True)
 
     @property
     def failed(self):
@@ -121,7 +128,8 @@ def main():
             again = subprocess.run([args.bin, "cleanup"] + common, capture_output=True, text=True)
             c.check("a second cleanup finds nothing left under the revision prefix",
                     again.returncode == 0 and "cleanup removed 0 object versions" in again.stdout
-                    and "kept " not in again.stdout, again.stdout.strip().splitlines()[-1] if again.stdout.strip() else "")
+                    and "kept " not in again.stdout + again.stderr,
+                    again.stdout.strip().splitlines()[-1] if again.stdout.strip() else "")
     code = finish(c, results, args, interrupted)
     return 130 if interrupted else code
 
@@ -230,6 +238,21 @@ def steps(args, c, common, results, state):
     c.check("second download was served by ranged B2 reads (HTTP 206, NewRangeReader)",
             len(ranged) >= 2 and served >= up[WEIGHTS]["size"],
             f"{len(ranged)} ranged reads of {', '.join(map(str, blocks))} bytes, {served} bytes in total")
+    # Downloads the clients gave up on and retried still end with the right
+    # bytes, so they never fail a check; count them so a slow link shows up.
+    issues = {"client_aborted": 0, "b2_read_error": 0, "b2_short_read": 0}
+    with open(os.path.join(args.run_dir, "server.log")) as f:
+        for line in f:
+            for tag in issues:
+                if re.search(rf"\b{tag}\b", line):
+                    issues[tag] += 1
+    results["interrupted_downloads"] = issues
+    detail = ", ".join(f"{k}={v}" for k, v in issues.items())
+    if any(issues.values()):
+        c.warn("service log shows interrupted downloads that clients retried "
+               "(on a slow link, raise HF_HUB_DOWNLOAD_TIMEOUT)", detail)
+    else:
+        print(f"INFO  no interrupted downloads in the service log  {detail}", flush=True)
     for name, r in sorted(client["negative"].items()):
         c.check(f"client gets the right error for {name.replace('_', ' ')}", r["ok"], f"raised {r['raised']}")
 
@@ -270,6 +293,7 @@ def steps(args, c, common, results, state):
 
 def finish(c, results, args, interrupted=False):
     results["checks"] = c.items
+    results["warnings"] = c.warnings
     with open(os.path.join(args.run_dir, "results.json"), "w") as f:
         json.dump(results, f, indent=2, sort_keys=True)
     total = len(c.items)
@@ -279,7 +303,8 @@ def finish(c, results, args, interrupted=False):
         print(f"\ninterrupted: the run did not finish ({passed} of the {total} checks that ran passed); details in {where}/",
               flush=True)
     else:
-        print(f"\n{passed} of {total} checks passed; details in {where}/", flush=True)
+        warned = f", {len(c.warnings)} warning(s)" if c.warnings else ""
+        print(f"\n{passed} of {total} checks passed{warned}; details in {where}/", flush=True)
     return 1 if c.failed else 0
 
 
