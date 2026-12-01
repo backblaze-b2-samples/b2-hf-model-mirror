@@ -63,9 +63,12 @@ logs and `results.json` to `.local/runs/<nonce>/`.
   (build tag `integration`, run by `make test`).
 - `cleanup` deletes every version of `manifest.json` (first, so an interrupted cleanup leaves an
   unserved revision) and of every key under the revision's `files/`, listed or not.
-- Reads: `store.B2.GetRange` fetches a small first chunk (fast first byte), then the rest in
-  chunks sized by the range (`planRead`); callers pass the known length. Only a bare `io.EOF`
-  ends a read; Blazer's wrapped `io.ErrUnexpectedEOF` is a failure.
+- Reads: `store.B2.GetRange` ramps the request size (`planRead`): 256 KiB (fast first byte), 1 MiB,
+  then 4 MiB requests two at a time, so chunk size times concurrency stays at or below 8 MiB
+  (`maxInFlight`, also the memory an open read holds). One Blazer reader per segment, chained by
+  `seqReader`; callers pass the known length. A segment that ends before its planned size ends the
+  read, never splices the next one. Only a bare `io.EOF` ends a read; Blazer's wrapped
+  `io.ErrUnexpectedEOF` is a failure.
 
 ## Known technical debt
 

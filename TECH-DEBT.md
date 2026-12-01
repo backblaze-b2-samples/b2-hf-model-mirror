@@ -3,30 +3,6 @@
 Open issues found in review that are not fixed yet. Each entry says where it is, what happens, and
 the suggested fix. Remove an entry when its fix lands.
 
-## Long gap with no bytes during downloads (affects users)
-
-- Where: `internal/store/b2.go` (`planRead`, `splitReader`) and `internal/hub/server.go` (full reads).
-- What happens: after the first 256 KiB, a read requests chunks of up to 32 MiB, two in parallel.
-  Blazer returns no byte of a chunk until the whole chunk has arrived, so a client waits for about
-  min(remaining, 64 MiB) divided by the B2 bandwidth before the next byte. `huggingface_hub` gives up
-  after 10 seconds without data by default. A large file then needs more than about 6.4 MB/s from B2
-  to the service, and the 17 MiB test file more than about 1.7 MB/s. Each client retry only gains
-  256 KiB, so on a slow link a download can fail even with retries. The README Limits section
-  currently only suggests raising `HF_HUB_DOWNLOAD_TIMEOUT`.
-- Observed: it is not limited to slow links. On a link with sub-second connects to B2, one of two
-  `make demo` runs failed when `snapshot_download` timed out on `pytorch_model.bin` after the first
-  256 KiB, and every completed run reported client retries (`client_aborted` warnings).
-- Suggested fix: ramp the chunk size (256 KiB, 1 MiB, 4 MiB, 8 MiB, ...) or cap chunk size times
-  concurrency at about 4 to 8 MiB on the serving path. That keeps the request count low without
-  long silences.
-
-## Memory per open read
-
-- Where: same code as above.
-- What happens: each open read can buffer about 64 MiB (two 32 MiB chunks). With the default eight
-  parallel downloads of `snapshot_download`, the service can hold about 512 MiB.
-- Suggested fix: the same chunk cap as above.
-
 ## Manifest read errors cause a full re-mirror
 
 - Where: `internal/mirror/mirror.go`, where the existing manifest is read before a re-mirror.

@@ -95,7 +95,7 @@ PASS  vocab.txt: downloaded bytes match the Hub revision and the manifest  23150
 PASS  Transformers loads the model and runs a forward pass  BertModel 4385920 params, hidden state [1, 11, 128]
 PASS  ranged second download matches the Hub SHA-256  17756393 bytes
 PASS  second download was served by ranged B2 reads (HTTP 206, NewRangeReader)  3 ranged reads of 6291456, 6291456, 5173481 bytes, 17756393 bytes in total
-WARN  service log shows interrupted downloads that clients retried (on a slow link, raise HF_HUB_DOWNLOAD_TIMEOUT)  client_aborted=1, b2_read_error=0, b2_short_read=0
+INFO  no interrupted downloads in the service log  client_aborted=0, b2_read_error=0, b2_short_read=0
 PASS  client gets the right error for branch name  raised RevisionNotFoundError
 PASS  client gets the right error for missing file  raised RemoteEntryNotFoundError
 PASS  client gets the right error for unmirrored revision  raised RevisionNotFoundError
@@ -226,10 +226,10 @@ credentials.
    manifest, and streams file bytes from B2 with `Object.NewRangeReader`. A `Range` request
    reads only that window, so resumed downloads and block readers such as `HfFileSystem` fetch
    only the bytes they ask for. Blazer returns no byte until its current chunk (one B2 download
-   request) has arrived, so each read starts with one 256 KiB request, which keeps the first
+   request) has arrived, so each read ramps up: a 256 KiB request first, which keeps the first
    byte early for clients with a per-read timeout (`huggingface_hub` waits 10 seconds by
-   default), and fetches the rest of the range in requests of up to 32 MiB, started while the
-   first chunk is being sent.
+   default), then a 1 MiB request, then 4 MiB requests two at a time, started while the earlier
+   chunks are being sent.
 
 | Endpoint | Answer |
 |---|---|
@@ -339,11 +339,12 @@ meant replacing most of its code, so the service implements the three endpoints 
   fail with `404 EntryNotFound` ("missing from B2").
 - `HEAD` on a resolve URL answers from the cached manifest and does not touch B2, so it does
   not notice an object deleted behind the service's back; the following `GET` does.
-- `huggingface_hub` gives up on a read after 10 seconds without data and retries. After the
-  first 256 KiB, the service sends nothing until the next whole chunk (up to 32 MiB) has
-  arrived from B2, so on a slow link between the service and B2, or between the client and the
-  service, raise `HF_HUB_DOWNLOAD_TIMEOUT` (seconds) in the client's environment.
-- Each open read holds up to two 32 MiB chunks in memory while it streams.
+- `huggingface_hub` gives up on a read after 10 seconds without data and retries. The service
+  sends nothing until the next whole chunk (at most 4 MiB) has arrived from B2, so on a very
+  slow link between the service and B2, or between the client and the service, raise
+  `HF_HUB_DOWNLOAD_TIMEOUT` (seconds) in the client's environment.
+- Each open read holds about 8 MiB in memory while it streams (two 4 MiB chunks, plus up to
+  1 MiB from the ramp-up at the start).
 - `serve` stops gracefully on Ctrl+C or SIGTERM and then exits 0. The other commands exit 130
   when interrupted.
 - Unfinished large-file uploads: a failed upload is cancelled right away, but if the process is

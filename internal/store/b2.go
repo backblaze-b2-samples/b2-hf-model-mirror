@@ -12,37 +12,63 @@ import (
 	"github.com/Backblaze/blazer/b2"
 )
 
-// Reader tuning for GetRange. Blazer returns no byte until the chunk it is
-// reading has fully arrived, and each chunk is one B2 download request.
+// Reader tuning for GetRange. Blazer returns no byte of a chunk until the whole
+// chunk has arrived, and each chunk is one B2 download request. A client with a
+// short read timeout (huggingface_hub waits 10 seconds) therefore needs chunks
+// that arrive quickly, so a read ramps up: small chunks first, then a bulk size
+// capped so that chunk size times concurrency (also the memory one open read
+// holds while it streams) stays at or below maxInFlight.
 const (
-	firstChunkSize  = 256 << 10 // the first request: small, so the first byte arrives early
-	maxRestChunk    = 32 << 20  // the requests after it: as large as the range, up to 32 MiB
-	restConcurrency = 2         // rest chunks downloaded in parallel
+	firstChunkSize  = 256 << 10 // first request: small, so the first byte arrives early
+	midChunkSize    = 1 << 20   // second request
+	bulkChunkSize   = 4 << 20   // every request after those
+	bulkConcurrency = 2         // bulk chunks downloaded in parallel
+	maxInFlight     = 8 << 20   // cap on chunk size times concurrency
 )
 
-// readPlan splits one read into B2 download requests.
+// readSegment is a part of a read that one Blazer range reader fetches in
+// chunks of the given size.
+type readSegment struct {
+	size        int64 // bytes in the segment (-1: to the end of the object)
+	chunk       int   // bytes per download request
+	concurrency int   // chunks downloaded in parallel
+}
+
+// readPlan splits one read into consecutive segments with growing chunks.
 type readPlan struct {
-	first     int64 // bytes in the first request
-	restChunk int   // chunk size of the requests after the first (0: none)
-	requests  int   // download requests for a known length (0 when unknown)
+	segments []readSegment
+	requests int // download requests for a known length (0 when unknown)
 }
 
 // planRead plans a read of length bytes (length < 0 reads to the end of the
-// object): one small first request, then chunks sized by what remains, so a
-// 17 MiB read takes 2 requests instead of one per small chunk.
+// object): a 256 KiB request, a 1 MiB request, then 4 MiB requests two at a
+// time. A 17 MiB read takes 6 requests.
 func planRead(length int64) readPlan {
-	if length >= 0 && length <= firstChunkSize {
-		return readPlan{first: length, requests: 1}
+	var p readPlan
+	known := length >= 0
+	remaining := length
+	add := func(size int64, chunk int64, concurrency int) {
+		if known {
+			size = min(size, remaining)
+			remaining -= size
+			chunk = min(chunk, size)
+			p.requests += int((size + chunk - 1) / chunk)
+		}
+		p.segments = append(p.segments, readSegment{size: size, chunk: int(chunk), concurrency: concurrency})
 	}
-	p := readPlan{first: firstChunkSize, restChunk: maxRestChunk}
-	if length < 0 {
+	add(firstChunkSize, firstChunkSize, 1)
+	if known && remaining <= 0 {
 		return p
 	}
-	rest := length - firstChunkSize
-	if rest < maxRestChunk {
-		p.restChunk = int(rest)
+	add(midChunkSize, midChunkSize, 1)
+	if known && remaining <= 0 {
+		return p
 	}
-	p.requests = 1 + int((rest+int64(p.restChunk)-1)/int64(p.restChunk))
+	if known {
+		add(remaining, bulkChunkSize, bulkConcurrency)
+	} else {
+		add(-1, bulkChunkSize, bulkConcurrency)
+	}
 	return p
 }
 
@@ -180,8 +206,8 @@ func (s *B2) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	return s.GetRange(ctx, key, 0, -1)
 }
 
-// GetRange reads with Blazer's ranged reader (Object.NewRangeReader) in two
-// parts, as planRead says: the small first chunk is read here, so a missing
+// GetRange reads with Blazer's ranged reader (Object.NewRangeReader), one
+// reader per segment of planRead. The first segment is read here, so a missing
 // object surfaces as ErrNotFound before the caller writes response headers,
 // and the download of the rest starts at once in the background.
 func (s *B2) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
@@ -192,28 +218,34 @@ func (s *B2) GetRange(ctx context.Context, key string, offset, length int64) (io
 		return io.NopCloser(strings.NewReader("")), nil
 	}
 	obj := s.bucket.Object(key)
-	p := planRead(length)
-	head := obj.NewRangeReader(ctx, offset, p.first)
-	head.ChunkSize = int(p.first)
-	head.ConcurrentDownloads = 1
-	buf, err := readHead(head, p.first)
+	segs := planRead(length).segments
+	first := segs[0]
+	head := obj.NewRangeReader(ctx, offset, first.size)
+	head.ChunkSize = first.chunk
+	head.ConcurrentDownloads = first.concurrency
+	buf, err := readHead(head, first.size)
 	_ = head.Close()
 	if err != nil {
 		return nil, fail(ctx, "read "+key, err, s.secrets)
 	}
-	if int64(len(buf)) < p.first || p.restChunk == 0 {
+	if int64(len(buf)) < first.size || len(segs) == 1 {
 		// The object ended inside the first chunk, or the range fits in it.
 		return newSplitReader(buf, nil, nil), nil
 	}
-	restLen := int64(-1)
-	if length > 0 {
-		restLen = length - p.first
-	}
 	rctx, cancel := context.WithCancel(ctx)
-	rest := obj.NewRangeReader(rctx, offset+p.first, restLen)
-	rest.ChunkSize = p.restChunk
-	rest.ConcurrentDownloads = restConcurrency
-	return newSplitReader(buf, rest, cancel), nil
+	var rest []segmentSource
+	off := offset + first.size
+	for _, seg := range segs[1:] {
+		start, seg := off, seg
+		rest = append(rest, segmentSource{want: seg.size, open: func() io.ReadCloser {
+			r := obj.NewRangeReader(rctx, start, seg.size)
+			r.ChunkSize = seg.chunk
+			r.ConcurrentDownloads = seg.concurrency
+			return r
+		}})
+		off += seg.size
+	}
+	return newSplitReader(buf, newSeqReader(rest), cancel), nil
 }
 
 // Size reads the object's attributes (Object.Attrs).
@@ -329,4 +361,118 @@ func (r *splitReader) Close() error {
 	}
 	<-r.ready
 	return r.rest.Close()
+}
+
+// segmentSource opens one segment's reader when it is first needed.
+type segmentSource struct {
+	open func() io.ReadCloser
+	want int64 // bytes the segment should deliver (-1: to the end of the object)
+}
+
+type seqSegment struct {
+	src   segmentSource
+	r     io.ReadCloser
+	got   int64
+	warm  bool          // the segment has returned its first Read
+	ready chan struct{} // set when a background first Read was started; closed when it returned
+	pbuf  []byte        // bytes from that Read not yet returned
+	perr  error         // its error, returned after pbuf
+}
+
+func (s *seqSegment) ensureOpen() {
+	if s.r == nil {
+		s.r = s.src.open()
+	}
+}
+
+// prefetch starts the segment's first Read in the background.
+func (s *seqSegment) prefetch() {
+	if s.ready != nil {
+		return
+	}
+	s.ensureOpen()
+	s.ready = make(chan struct{})
+	go func() {
+		defer close(s.ready)
+		buf := make([]byte, 32<<10)
+		n, err := s.r.Read(buf)
+		s.pbuf, s.perr = buf[:n], err
+	}()
+}
+
+func (s *seqSegment) read(p []byte) (int, error) {
+	if s.ready != nil {
+		<-s.ready
+		if len(s.pbuf) > 0 {
+			n := copy(p, s.pbuf)
+			s.pbuf = s.pbuf[n:]
+			return n, nil
+		}
+		if s.perr != nil {
+			return 0, s.perr
+		}
+	}
+	return s.r.Read(p)
+}
+
+// seqReader reads its segments one after another. Once a segment has returned
+// its first bytes, the next segment's first Read starts in the background, so
+// its first chunk is on its way while the current one is still being sent. A
+// segment that ends before its planned size (the object is shorter than
+// planned) ends the whole read instead of splicing in the next segment.
+type seqReader struct {
+	segs []*seqSegment
+	i    int
+}
+
+func newSeqReader(srcs []segmentSource) *seqReader {
+	q := &seqReader{}
+	for _, src := range srcs {
+		q.segs = append(q.segs, &seqSegment{src: src})
+	}
+	return q
+}
+
+func (q *seqReader) Read(p []byte) (int, error) {
+	for q.i < len(q.segs) {
+		s := q.segs[q.i]
+		s.ensureOpen()
+		n, err := s.read(p)
+		s.got += int64(n)
+		if !s.warm {
+			s.warm = true
+			if q.i+1 < len(q.segs) {
+				q.segs[q.i+1].prefetch()
+			}
+		}
+		if err != io.EOF {
+			return n, err
+		}
+		if s.src.want >= 0 && s.got < s.src.want {
+			q.i = len(q.segs)
+		} else {
+			q.i++
+		}
+		if n > 0 {
+			return n, nil
+		}
+	}
+	return 0, io.EOF
+}
+
+// Close closes every segment that was opened, after any background Read of it
+// has returned. Callers cancel the segments' context first.
+func (q *seqReader) Close() error {
+	var first error
+	for _, s := range q.segs {
+		if s.ready != nil {
+			<-s.ready
+		}
+		if s.r != nil {
+			if err := s.r.Close(); err != nil && first == nil {
+				first = err
+			}
+		}
+	}
+	return first
 }
