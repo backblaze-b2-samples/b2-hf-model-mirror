@@ -43,7 +43,8 @@ logs and `results.json` to `.local/runs/<nonce>/`.
 - Blazer calls: `b2.NewClient`, `Client.Bucket`, `Object.NewWriter` (with `WithProgress` and
   `WithCancelOnError`), `Object.Attrs`, `Object.NewRangeReader`,
   `Bucket.List` with `ListPrefix` and `ListHidden`, `Object.Delete`. Do not use
-  `ListUnfinished`: in Blazer v0.10.1 it ignores `ListPrefix` and lists the whole bucket.
+  `ListUnfinished`: a failed upload is cancelled by `WithCancelOnError`, so none is left to list
+  (before Blazer v0.11.0, `ListUnfinished` ignored `ListPrefix` and listed the whole bucket).
 - Configuration comes only from the environment or `.env`, under `B2_APPLICATION_KEY_ID`,
   `B2_APPLICATION_KEY`, `B2_BUCKET_NAME` and `B2_REGION` (`B2_PUBLIC_URL_BASE` is unused), with
   no aliases.

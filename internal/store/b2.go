@@ -259,8 +259,9 @@ func (s *B2) Size(ctx context.Context, key string) (int64, error) {
 
 // Versions lists every file version under prefix (Bucket.List with
 // ListPrefix and ListHidden). Unfinished large-file uploads are not listed:
-// Blazer's ListUnfinished ignores ListPrefix and would list the whole bucket.
-// Put cancels a failed large upload instead (WithCancelOnError).
+// Put cancels a failed large upload right away (WithCancelOnError), so there
+// is nothing to list. (Blazer v0.11.0 and later honor ListPrefix in
+// ListUnfinished; older versions list the whole bucket.)
 func (s *B2) Versions(ctx context.Context, prefix string) ([]Version, error) {
 	var out []Version
 	it := s.bucket.List(ctx, b2.ListPrefix(prefix), b2.ListHidden())
